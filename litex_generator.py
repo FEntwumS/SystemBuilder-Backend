@@ -232,15 +232,6 @@ class LiteXSoCGenerator(SoCMini):
         if kwargs['SDcard']:
             platform.add_extension(get_SDcard_io())
             self.add_sdcard()
-
-        """
-        I'm preparing some addittional functionality here that shall be kept inactive until the
-        relevant fields are added to the GUI.  
-
-        if kwargs['spi_sdcard']:
-            platform.add_extension(get_spiSDcard_io())
-            self.add_spi_sdcard()
-        """ 
         
         if kwargs['external_modules']:  #check for entries in external_modules
             for i in kwargs['external_modules']:
@@ -306,14 +297,18 @@ class LiteXSoCGenerator(SoCMini):
             self.comb += s_bus.connect_to_pads(wb_pads, mode="slave")
         
         # MMAP Master Interface --------------------------------------------------------------------
-        # FIXME: Allow Region configuration.
+        
         if kwargs['external_bus_master_interface']: 
+            ext_region_origin   = kwargs['external_bus_region_origin']
+            ext_region_size     = kwargs['external_bus_region_size']
+            ext_region_cached   = kwargs['external_bus_region_cached']  
+            
             m_bus = {
                 "wishbone" : wishbone.Interface(data_width=bus_width, adr_width=bus_addr_width),
                 "axi-lite" : axi.AXILiteInterface(data_width=bus_width, address_width=bus_addr_width),
                 "axi" : axi.AXIInterface(data_width=bus_width, address_width=bus_addr_width), #TODO: Test if this works properly!
             }[kwargs["bus_standard"]]
-            wb_region = SoCRegion(origin=0xa000_0000, size=0x1000_0000, cached=False) # FIXME.
+            wb_region = SoCRegion(origin=ext_region_origin, size=ext_region_size, cached=ext_region_cached)
             self.bus.add_slave(name="mmap_bus_m", slave=m_bus, region=wb_region)
             platform.add_extension(m_bus.get_ios("mmap_bus_m"))
             wb_pads = platform.request("mmap_bus_m")
@@ -406,8 +401,9 @@ def builder_arg_filter(**kwargs):
         for v_key in valid_keys:
             if v_key == arg_key:
                 valid_args.update({v_key: kwargs[v_key]})
-    #TODO: Add option for compile software?
-    #valid_args.update({"compile_software" : True})
+
+    #valid_args.update({"build" : True})
+    valid_args.update({"build_backend" : "litex"})
     valid_args.update({"compile_gateware" : False})
     
     return valid_args     
