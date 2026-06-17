@@ -2,16 +2,17 @@ FROM ubuntu:22.04
 # Set non-interactive mode for apt
 # This prevents some packages from prompting for user input during installation
 # install riscv gcc toolchain here instead of in litex_setup to avoid user input during installation
-RUN apt-get update && apt-get install -y \
+RUN apt-get update  \
+    && apt-get install -y \
     wget \
     git \
     build-essential \
     verilator \
-    python3.10 \ 
+    python3.10 \
     python3-pip \
     python3-venv \
-    gcc-riscv64-unknown-elf 
-RUN apt-get clean
+    gcc-riscv64-unknown-elf  \
+    && apt-get clean
 WORKDIR /litex
 
 RUN python3 -m pip install --upgrade pip
@@ -25,6 +26,9 @@ RUN . /litex/venv/bin/activate && ./litex_setup.py --init --install --config=ful
 RUN . /litex/venv/bin/activate && pip3 install meson ninja
 # RUN . /litex/venv/bin/activate && ./litex_setup.py --gcc=riscv
 RUN apt install libevent-dev libjson-c-dev -y
+
+RUN cp litex/litex/__init__.py litex/__init__.py
+
 COPY ./litex_generator.py .
 COPY ./generator_aux_CRG.py .
 COPY ./generator_aux_CSR.py .
