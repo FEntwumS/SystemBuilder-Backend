@@ -1,54 +1,56 @@
-FROM ubuntu:22.04
-# Set non-interactive mode for apt
-# This prevents some packages from prompting for user input during installation
-# install riscv gcc toolchain here instead of in litex_setup to avoid user input during installation
-RUN apt-get update  \
+FROM ubuntu:24.04
+
+# Pinned versions, so that rebuilding the image gives reproducible results.
+# for now using 2026.08 versio of litex
+# for the pythondata-cpu-microwatt Git repository.
+# Override at build time with e.g. "docker build --build-arg LITEX_TAG=... -t liteximg ."
+ARG LITEX_TAG=2026.08
+ARG OPENEYE_COMMIT=1df5577353fbb863f5e409a98ff50af0680c7f36
+
+# Non-interactive mode for apt, prevents packages from prompting for user input during installation
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install the riscv gcc toolchain here instead of in litex_setup to avoid user input during installation.
+# python3 on Ubuntu 22.04 is Python 3.10, which is used for the virtual environment.
+RUN apt-get update \
     && apt-get install -y \
     wget \
     git \
     build-essential \
     verilator \
-    python3.11 \
+    python3 \
     python3-pip \
     python3-venv \
     gcc-riscv64-unknown-elf \
-    && apt-get clean 
+    libcairo2 \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
-# download working release (2025.12) of litex repository and unpack in seperate folder to avoid issues with litex_setup.py script
-# the litex_setup.py of release 2026.04 is not working as it throws an sha error for pythondata-cpu-microwatt Git repository
-WORKDIR /downloads
-RUN wget https://raw.githubusercontent.com/enjoy-digital/litex/master/litex_setup.py
-#RUN wget https://github.com/enjoy-digital/litex/archive/refs/tags/2025.12.tar.gz
-#RUN wget https://github.com/enjoy-digital/litex/archive/refs/tags/2026.04.tar.gz
-#RUN tar -xvzf 2025.12.tar.gz && rm 2025.12.tar.gz
-
-# setup folder for systembuilder with virtual environment and fentwums generator script
+# Setup folder for systembuilder with virtual environment.
+# Putting the venv first on PATH activates it for all following RUN steps and for every
+# command run in the container, so "pip" and "python3" always refer to the venv.
 WORKDIR /systembuilder
-
-#Clone OpenEye Repository
-RUN git clone https://github.com/Learning-Chips-Lab/OpenEye
-
 RUN python3 -m venv .venv
-RUN . .venv/bin/activate && pip install --upgrade pip setuptools
-RUN . .venv/bin/activate && pip install wheel meson ninja
+ENV VIRTUAL_ENV=/systembuilder/.venv
+ENV PATH=/systembuilder/.venv/bin:$PATH
+RUN pip install --upgrade pip setuptools \
+    && pip install wheel meson ninja sphinxcontrib-wavedrom
 
+# Install LiteX (pinned release) into the venv
+WORKDIR /litex_install
+RUN wget -O /litex_install/litex_setup.py https://raw.githubusercontent.com/enjoy-digital/litex/${LITEX_TAG}/litex_setup.py \
+    && python3 litex_setup.py --init --install --config=full --tag=${LITEX_TAG}
+
+# Clone OpenEye repository (pinned commit).
+# OpenEye/requirements.txt is not installed: the generator scripts used here only need PyYAML
+# (installed with LiteX); the requirements file is for OpenEye's tests and docs (tensorflow, sphinx, cocotb).
+WORKDIR /systembuilder
+RUN git clone https://github.com/Learning-Chips-Lab/OpenEye \
+    && git -C OpenEye checkout ${OPENEYE_COMMIT}
+
+# Copy own scripts last, so that changing them does not invalidate the cached LiteX installation
 COPY ./litex_generator.py .
 COPY ./generator_aux_CRG.py .
 COPY ./generator_aux_CSR.py .
 COPY ./generator_aux_DMA.py .
-
-RUN pip install -r OpenEye/requirements.txt
 COPY ./openeye_interface.py OpenEye/src
-
-WORKDIR /litex_install
-RUN . /systembuilder/.venv/bin/activate && python3 /downloads/litex_setup.py --init --install --config=full
-WORKDIR /litex_install/litex
-RUN python3 setup.py install
-RUN pip install sphinxcontrib-wavedrom
-RUN apt install libcairo2 -y
-# RUN apt install libevent-dev libjson-c-dev -y
-
-WORKDIR /systembuilder
-
-# RUN . /systembuilder/.venv/bin/activate && ./litex_setup.py --gcc=riscv
-

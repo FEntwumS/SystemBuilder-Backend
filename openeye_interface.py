@@ -37,13 +37,11 @@ def parse_parameters(lines):
 def do_stuff(input_file):
     #start by reading input file
     print(input_file)
-    lines = []
     try:
         with open(input_file) as f:
-            for line in f:
-                lines.append(line)
-    except ValueError:
-        print ("No valid input file found! This should not happen.")
+            lines = f.readlines()
+    except (OSError, ValueError) as e:
+        sys.exit(f"Error: could not read parameter file '{input_file}': {e}")
     
     #For now I will just use the .vh file as source of the paramters
     parameters = parse_parameters(lines)
@@ -65,11 +63,7 @@ def do_stuff(input_file):
     create_vh_file_from_envvars(file_path_vh = vh_path_abs, file_path_hdl = v_path_abs)
     
 if __name__ == "__main__":
-    try: 
-        in_file = sys.argv[1]
-    except:
-        print(sys.argv[0])
-        print(sys.argv[1])
-        exit()        
-    
-    do_stuff(in_file)
+    if len(sys.argv) != 2:
+        sys.exit(f"Usage: {sys.argv[0]} <parameter_file>")
+
+    do_stuff(sys.argv[1])

@@ -10,6 +10,7 @@
 
 import argparse
 import inspect
+import ipaddress
 import shutil
 import yaml
 import sys
@@ -169,6 +170,75 @@ DEVICES = {
 }
 NOT_IMPLEMENTED_DEVICES = ("Altera",)   # selectable in the GUI, but no platform/CRG yet
 
+# Ethernet -----------------------------------------------------------------------------------------
+# Ethernet is only supported on real devices: the LiteEth PHYs need the device-specific reset
+# synchronizers (and DDR blocks for some PHYs), which the generic platform does not provide.
+# The pads use the usual LiteX names ("eth_clocks", "eth"), as the PHY classes expect them.
+
+def _eth_mii_ios():
+    return [
+        ("eth_clocks", 0,
+            Subsignal("tx", Pins(1)),
+            Subsignal("rx", Pins(1)),
+        ),
+        ("eth", 0,
+            Subsignal("rst_n",   Pins(1)),
+            Subsignal("mdio",    Pins(1)),
+            Subsignal("mdc",     Pins(1)),
+            Subsignal("rx_dv",   Pins(1)),
+            Subsignal("rx_data", Pins(4)),
+            Subsignal("tx_en",   Pins(1)),
+            Subsignal("tx_data", Pins(4)),
+        ),
+    ]
+
+def _eth_rmii_ios():
+    return [
+        ("eth_clocks", 0,
+            Subsignal("ref_clk", Pins(1)),
+        ),
+        ("eth", 0,
+            Subsignal("rst_n",   Pins(1)),
+            Subsignal("mdio",    Pins(1)),
+            Subsignal("mdc",     Pins(1)),
+            Subsignal("crs_dv",  Pins(1)),
+            Subsignal("rx_data", Pins(2)),
+            Subsignal("tx_en",   Pins(1)),
+            Subsignal("tx_data", Pins(2)),
+        ),
+    ]
+
+def _eth_mii_phy(clock_pads, pads):
+    from liteeth.phy.mii import LiteEthPHYMII
+    return LiteEthPHYMII(clock_pads, pads)
+
+def _eth_rmii_phy(clock_pads, pads):
+    from liteeth.phy.rmii import LiteEthPHYRMII
+    # refclk_cd=None: the 50 MHz reference clock comes from the PHY chip / oscillator
+    # (eth_clocks_ref_clk is an input), so the CRG does not need to provide an "eth" clock.
+    return LiteEthPHYRMII(clock_pads, pads, refclk_cd=None)
+
+@dataclass(frozen=True)
+class EthPhySpec:
+    make_ios: Callable   # () -> list of IO definitions
+    make_phy: Callable   # (clock_pads, pads) -> PHY
+    devices:  tuple      # devices the PHY can be used with
+
+ETH_PHYS = {
+    # MII/RMII only use SDR logic and reset synchronizers, so they work with all real devices.
+    "MII":  EthPhySpec(_eth_mii_ios,  _eth_mii_phy,  tuple(DEVICES)),
+    "RMII": EthPhySpec(_eth_rmii_ios, _eth_rmii_phy, tuple(DEVICES)),
+}
+ETH_MODES = ("Etherbone",)   # eth_mode None (or "None") disables Ethernet
+
+def parse_int(value):
+    """Integers may be given as YAML numbers or as strings like "0x10e2d5000000"."""
+    if isinstance(value, bool):
+        raise ValueError(f"expected an integer, got {value!r}")
+    if isinstance(value, int):
+        return value
+    return int(str(value).strip(), 0)
+
 # Configuration ------------------------------------------------------------------------------------
 # The YAML file stays flat. It contains
 #   - options of this generator          -> GeneratorOpts
@@ -246,6 +316,13 @@ class GeneratorOpts:
     SDcard:        bool = False
     oe_dma_width:  int | None = None
 
+    # Ethernet (real devices only, see ETH_PHYS / ETH_MODES)
+    eth_mode:        str | None = None          # None -> no Ethernet
+    eth_phy:         str = "RMII"
+    eth_ip_address:  str = "192.168.1.50"
+    eth_mac_address: int | str = 0x10e2d5000000
+    eth_udp_port:    int | str = 1234
+
     # External bus interfaces (the bus_* options are also handed to SoCCore)
     bus_standard:                  str = "wishbone"
     bus_data_width:                int = 32
@@ -272,6 +349,9 @@ class GeneratorOpts:
         self.sys_clk_freq = int(self.sys_clk_freq)
         if self.ref_clk_freq is not None:
             self.ref_clk_freq = int(self.ref_clk_freq)
+        if self.eth_mode is not None:   # values are only checked (and used) with Ethernet enabled
+            self.eth_mac_address = parse_int(self.eth_mac_address)
+            self.eth_udp_port    = parse_int(self.eth_udp_port)
 
     def modules(self):
         return [ExternalModule.from_dict(k, v) for k, v in self.external_modules.items()]
@@ -311,6 +391,8 @@ class GeneratorOpts:
         if self.soft_spi and self.hard_spi:
             errors.append("soft_spi and hard_spi are mutually exclusive")
 
+        errors += self._check_ethernet()
+
         if self.external_bus_master_interface:
             for attr in ("external_bus_region_origin", "external_bus_region_size"):
                 if getattr(self, attr) is None:
@@ -329,6 +411,40 @@ class GeneratorOpts:
                 if mod.instance_name in seen:
                     errors.append(f"external_modules.{key}: duplicate instance_name {mod.instance_name!r}")
                 seen.add(mod.instance_name)
+
+        return errors
+
+    def _check_ethernet(self):
+        errors = []
+        if self.eth_mode is None:
+            return errors
+
+        if self.eth_mode not in ETH_MODES:
+            errors.append(f"eth_mode: {self.eth_mode!r} is not one of None, {', '.join(ETH_MODES)}")
+        if self.device not in DEVICES:
+            errors.append(f"eth_mode: Ethernet requires a real device, got device {self.device!r}")
+
+        if self.eth_phy not in ETH_PHYS:
+            errors.append(f"eth_phy: {self.eth_phy!r} is not one of {', '.join(ETH_PHYS)}")
+        elif self.device in DEVICES and self.device not in ETH_PHYS[self.eth_phy].devices:
+            errors.append(f"eth_phy: {self.eth_phy} is not supported on device {self.device!r}")
+
+        try:
+            ipaddress.IPv4Address(str(self.eth_ip_address))
+        except ValueError:
+            errors.append(f"eth_ip_address: {self.eth_ip_address!r} is not a valid IPv4 address")
+
+        try:
+            if not 0 <= parse_int(self.eth_mac_address) < 2**48:
+                raise ValueError
+        except (TypeError, ValueError):
+            errors.append(f"eth_mac_address: expected a 48-bit integer, got {self.eth_mac_address!r}")
+
+        try:
+            if not 0 < parse_int(self.eth_udp_port) < 2**16:
+                raise ValueError
+        except (TypeError, ValueError):
+            errors.append(f"eth_udp_port: expected a port number (1-65535), got {self.eth_udp_port!r}")
 
         return errors
 
@@ -449,6 +565,7 @@ class LiteXSoCGenerator(SoCMini):
             self._add_ice40_memory()
 
         self._add_peripherals(opts)
+        self._add_ethernet(opts)
         self._add_external_modules(opts)
 
         #TODO: Test this!
@@ -474,18 +591,22 @@ class LiteXSoCGenerator(SoCMini):
     def _create_platform_and_crg(self, opts):
         base_io = get_common_ios()     #start with minimal io for all platforms
 
-        if not opts.auto_pll or opts.device == "Generic":
+        # Platform: a real device always gets its own platform (needed e.g. for the vendor-specific
+        # reset synchronizers and DDR blocks of Ethernet PHYs), independent of auto_pll.
+        if opts.device == "Generic":
             platform = Platform(device="", io=base_io)
+        else:
+            platform = DEVICES[opts.device].make_platform(base_io)     # validated in GeneratorOpts
 
-            #Use dummy CRG for generic platform. User must take care of clocking.
+        # CRG: auto_pll only selects between the device-specific PLL CRG and the simple CRG.
+        if opts.auto_pll and opts.device != "Generic":
+            self.crg = DEVICES[opts.device].make_crg(platform, opts.sys_clk_freq, opts.ref_clk_freq)
+        else:
+            #Use dummy CRG without PLL. User must take care of clocking.
             self.submodules.crg = CRG(
                 clk = platform.request("clk"),
                 rst = platform.request("rst"),
             )
-        else:
-            spec     = DEVICES[opts.device]     # validated in GeneratorOpts
-            platform = spec.make_platform(base_io)
-            self.crg = spec.make_crg(platform, opts.sys_clk_freq, opts.ref_clk_freq)
         return platform
 
     # iCE40 memory -----------------------------------------------------------------------------------
@@ -544,6 +665,29 @@ class LiteXSoCGenerator(SoCMini):
         if opts.SDcard:
             platform.add_extension(get_SDcard_io())
             self.add_sdcard()
+
+    # Ethernet ---------------------------------------------------------------------------------------
+    def _add_ethernet(self, opts):
+        if opts.eth_mode is None:
+            return
+        platform = self.platform
+        spec     = ETH_PHYS[opts.eth_phy]   # validated in GeneratorOpts
+
+        # PHY. The pads appear as eth_clocks_* and eth_* ports of the generated SoC module.
+        platform.add_extension(spec.make_ios())
+        self.ethphy = spec.make_phy(
+            clock_pads = platform.request("eth_clocks"),
+            pads       = platform.request("eth"),
+        )
+
+        # Etherbone: UDP/IP stack with a Wishbone bus master (does not need a CPU).
+        if opts.eth_mode == "Etherbone":
+            self.add_etherbone(
+                phy         = self.ethphy,
+                ip_address  = str(opts.eth_ip_address),
+                mac_address = opts.eth_mac_address,
+                udp_port    = opts.eth_udp_port,
+            )
 
     # External modules -------------------------------------------------------------------------------
     def _add_external_modules(self, opts):
