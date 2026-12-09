@@ -172,11 +172,24 @@ NOT_IMPLEMENTED_DEVICES = ("Altera",)   # selectable in the GUI, but no platform
 
 # Ethernet -----------------------------------------------------------------------------------------
 # Ethernet is only supported on real devices: the LiteEth PHYs need the device-specific reset
-# synchronizers (and DDR blocks for some PHYs), which the generic platform does not provide.
-# The pads use the usual LiteX names ("eth_clocks", "eth"), as the PHY classes expect them.
+# synchronizers, DDR blocks and transceiver primitives, which the generic platform does not provide.
+# All pads are named "eth_clocks" / "eth" (usual LiteX names), so they appear as eth_* ports of the
+# generated SoC module.
 
-def _eth_mii_ios():
-    return [
+def _liteeth_import(module, name, what):
+    """Imports a PHY class, with a clear message if the installed LiteEth does not have it."""
+    try:
+        return getattr(__import__(module, fromlist=[name]), name)
+    except (ImportError, AttributeError):
+        raise ConfigError(
+            f"{what} needs a newer LiteEth than the one installed in the container "
+            f"({module}.{name} not found). It is available in LiteEth master (after release 2026.08).")
+
+# MII / RMII (external PHY chip) -------------------------------------------------------------------
+
+def _eth_mii(soc, platform, opts):
+    from liteeth.phy import LiteEthPHYMII
+    platform.add_extension([
         ("eth_clocks", 0,
             Subsignal("tx", Pins(1)),
             Subsignal("rx", Pins(1)),
@@ -190,10 +203,12 @@ def _eth_mii_ios():
             Subsignal("tx_en",   Pins(1)),
             Subsignal("tx_data", Pins(4)),
         ),
-    ]
+    ])
+    return LiteEthPHYMII(clock_pads=platform.request("eth_clocks"), pads=platform.request("eth"))
 
-def _eth_rmii_ios():
-    return [
+def _eth_rmii(soc, platform, opts):
+    from liteeth.phy import LiteEthPHYRMII
+    platform.add_extension([
         ("eth_clocks", 0,
             Subsignal("ref_clk", Pins(1)),
         ),
@@ -206,30 +221,125 @@ def _eth_rmii_ios():
             Subsignal("tx_en",   Pins(1)),
             Subsignal("tx_data", Pins(2)),
         ),
-    ]
-
-def _eth_mii_phy(clock_pads, pads):
-    from liteeth.phy.mii import LiteEthPHYMII
-    return LiteEthPHYMII(clock_pads, pads)
-
-def _eth_rmii_phy(clock_pads, pads):
-    from liteeth.phy.rmii import LiteEthPHYRMII
+    ])
     # refclk_cd=None: the 50 MHz reference clock comes from the PHY chip / oscillator
     # (eth_clocks_ref_clk is an input), so the CRG does not need to provide an "eth" clock.
-    return LiteEthPHYRMII(clock_pads, pads, refclk_cd=None)
+    return LiteEthPHYRMII(clock_pads=platform.request("eth_clocks"), pads=platform.request("eth"),
+        refclk_cd=None)
+
+# 10BASE-T (twisted pair on FPGA I/Os, LiteEth master only) ----------------------------------------
+
+def _eth_10baset(soc, platform, opts):
+    phy_cls = _liteeth_import("liteeth.phy", "LiteEthPHY10BASET", "The 10BASE-T PHY")
+    # Line driver/receiver outside of the core (as in the LiteEth standalone generator): the wrapper
+    # drives the transmit pair from eth_tx/eth_tx_en and feeds the received signal to eth_rx.
+    platform.add_extension([
+        ("eth", 0,
+            Subsignal("tx",    Pins(1)),
+            Subsignal("tx_en", Pins(1)),
+            Subsignal("rx",    Pins(1)),
+        ),
+    ])
+    # The PHY runs from sys, which must be a multiple of 20 MHz and >= 60 MHz (checked in GeneratorOpts).
+    return phy_cls(pads=platform.request("eth"), clk_freq=opts.sys_clk_freq, refclk_cd="sys")
+
+# 1000BASE-X on transceivers -----------------------------------------------------------------------
+# The transceiver data pins are top-level ports. eth_refclk is the reference clock *after* the
+# dedicated transceiver clock buffer (e.g. IBUFDS_GTE2 in the wrapper), as in the LiteEth generator.
+# eth_link_up shows the state of the link; the PHY reset is a CSR (ethphy_reset).
+
+def _basex_xilinx_pads(platform):
+    platform.add_extension([
+        ("eth", 0,
+            Subsignal("refclk",  Pins(1)),
+            Subsignal("txp",     Pins(1)),
+            Subsignal("txn",     Pins(1)),
+            Subsignal("rxp",     Pins(1)),
+            Subsignal("rxn",     Pins(1)),
+            Subsignal("link_up", Pins(1)),
+        ),
+    ])
+    return platform.request("eth")
+
+def _eth_basex_a7(soc, platform, opts):
+    from liteeth.phy import A7_1000BASEX
+    try:
+        from liteeth.phy.serial.gtp_7series import QPLLSettings, QPLL   # LiteEth master
+    except ImportError:
+        from liteeth.phy.a7_gtp import QPLLSettings, QPLL               # LiteEth <= 2026.08
+    pads = _basex_xilinx_pads(platform)
+    # The Artix-7 PHY does not create its PLL: instantiate the GTP QPLL (settings of the LiteEth generator).
+    soc.ethphy_qpll = qpll = QPLL(pads.refclk, QPLLSettings(
+        refclksel  = 0b001,
+        fbdiv      = 4,
+        fbdiv_45   = {125e6: 5, 156.25e6: 4}[opts.eth_refclk_freq],
+        refclk_div = 1,
+    ))
+    phy = A7_1000BASEX(qpll_channel=qpll.channels[0], data_pads=pads, sys_clk_freq=opts.sys_clk_freq)
+    soc.comb += pads.link_up.eq(phy.link_up)
+    return phy
+
+def _eth_basex_xilinx(class_name, refclk_from_fabric=None):
+    def make(soc, platform, opts):
+        phy_cls = _liteeth_import("liteeth.phy", class_name, f"The {class_name} PHY")
+        pads   = _basex_xilinx_pads(platform)
+        kwargs = dict(refclk_or_clk_pads=pads.refclk, data_pads=pads, sys_clk_freq=opts.sys_clk_freq,
+                      refclk_freq=opts.eth_refclk_freq)
+        if refclk_from_fabric is not None:
+            kwargs["refclk_from_fabric"] = refclk_from_fabric
+        phy = phy_cls(**kwargs)
+        soc.comb += pads.link_up.eq(phy.link_up)
+        return phy
+    return make
+
+def _eth_basex_gatemate(soc, platform, opts):
+    phy_cls = _liteeth_import("liteeth.phy.serial.basex.wrappers.serdes_gatemate", "GateMate_1000BASEX",
+        "The GateMate 1000BASE-X PHY")
+    # The SerDes uses dedicated pins and its own reference clock input, so only link_up is a port.
+    platform.add_extension([("eth", 0, Subsignal("link_up", Pins(1)))])
+    pads = platform.request("eth")
+    phy  = phy_cls(sys_clk_freq=opts.sys_clk_freq, ref_clk_freq=opts.eth_refclk_freq)
+    soc.comb += pads.link_up.eq(phy.link_up)
+    return phy
+
+# PHY table ----------------------------------------------------------------------------------------
+
+REAL_DEVICES = tuple(DEVICES)
 
 @dataclass(frozen=True)
 class EthPhySpec:
-    make_ios: Callable   # () -> list of IO definitions
-    make_phy: Callable   # (clock_pads, pads) -> PHY
-    devices:  tuple      # devices the PHY can be used with
+    make:         Callable          # (soc, platform, opts) -> PHY; adds its pads to the platform
+    devices:      tuple             # devices the PHY can be used with
+    refclk_freqs: tuple = ()        # allowed eth_refclk_freq values (transceivers only)
+    data_width:   int   = 8         # core data width for add_etherbone (32 -> core runs in sys)
+    timing_constraints: bool = True # False if the PHY runs from sys (no own clocks to constrain)
 
 ETH_PHYS = {
-    # MII/RMII only use SDR logic and reset synchronizers, so they work with all real devices.
-    "MII":  EthPhySpec(_eth_mii_ios,  _eth_mii_phy,  tuple(DEVICES)),
-    "RMII": EthPhySpec(_eth_rmii_ios, _eth_rmii_phy, tuple(DEVICES)),
+    # MII/RMII/10BASE-T only use SDR logic and reset synchronizers, so they work with all real devices.
+    "MII":      EthPhySpec(_eth_mii,     REAL_DEVICES),
+    "RMII":     EthPhySpec(_eth_rmii,    REAL_DEVICES),
+    "10BASE-T": EthPhySpec(_eth_10baset, REAL_DEVICES, timing_constraints=False),
+    # 1000BASE-X: one entry per transceiver type.
+    "1000BASE-X (Artix-7 GTP)":      EthPhySpec(_eth_basex_a7,                         ("XilinxS7",),
+                                                refclk_freqs=(125e6, 156.25e6)),
+    "1000BASE-X (Kintex-7 GTX)":     EthPhySpec(_eth_basex_xilinx("K7_1000BASEX"),     ("XilinxS7",),
+                                                refclk_freqs=(200e6,)),
+    "1000BASE-X (UltraScale GTH)":   EthPhySpec(_eth_basex_xilinx("KU_1000BASEX"),     ("XilinxUS",),
+                                                refclk_freqs=(200e6, 156.25e6)),
+    "1000BASE-X (UltraScale+ GTH)":  EthPhySpec(_eth_basex_xilinx("USP_GTH_1000BASEX", refclk_from_fabric=True),
+                                                ("XilinxUSP",), refclk_freqs=(200e6, 156.25e6)),
+    "1000BASE-X (UltraScale+ GTY)":  EthPhySpec(_eth_basex_xilinx("USP_GTY_1000BASEX", refclk_from_fabric=True),
+                                                ("XilinxUSP",), refclk_freqs=(200e6, 156.25e6)),
+    # GateMate: 32-bit PHY at 31.25 MHz, so the core runs at 32 bit in sys (sys_clk_freq >= 31.25 MHz).
+    "1000BASE-X (GateMate SerDes)":  EthPhySpec(_eth_basex_gatemate, ("Gatemate",),
+                                                refclk_freqs=(100e6,), data_width=32),
 }
-ETH_MODES = ("Etherbone",)   # eth_mode None (or "None") disables Ethernet
+
+# eth_mode None (or "None") disables Ethernet.
+#   Etherbone:      hardware UDP/IP stack with Etherbone (Wishbone master), no CPU needed.
+#   Etherbone+MAC:  hybrid mode, add_etherbone(with_ethmac=True): the CPU gets a software MAC
+#                   on the same PHY, with its own MAC and IP addresses. Requires a CPU.
+ETH_MODES = ("Etherbone", "Etherbone+MAC")
 
 def parse_int(value):
     """Integers may be given as YAML numbers or as strings like "0x10e2d5000000"."""
@@ -322,6 +432,11 @@ class GeneratorOpts:
     eth_ip_address:  str = "192.168.1.50"
     eth_mac_address: int | str = 0x10e2d5000000
     eth_udp_port:    int | str = 1234
+    eth_refclk_freq: float | None = None        # transceiver PHYs only; None -> first allowed value
+    # Software MAC of the CPU in hybrid mode (eth_mode "Etherbone+MAC")
+    eth_cpu_mac_address: int | str = 0x10e2d5000001
+    eth_cpu_local_ip:    str = "192.168.1.51"
+    eth_cpu_remote_ip:   str = "192.168.1.100"
 
     # External bus interfaces (the bus_* options are also handed to SoCCore)
     bus_standard:                  str = "wishbone"
@@ -350,8 +465,12 @@ class GeneratorOpts:
         if self.ref_clk_freq is not None:
             self.ref_clk_freq = int(self.ref_clk_freq)
         if self.eth_mode is not None:   # values are only checked (and used) with Ethernet enabled
-            self.eth_mac_address = parse_int(self.eth_mac_address)
-            self.eth_udp_port    = parse_int(self.eth_udp_port)
+            self.eth_mac_address     = parse_int(self.eth_mac_address)
+            self.eth_udp_port        = parse_int(self.eth_udp_port)
+            self.eth_cpu_mac_address = parse_int(self.eth_cpu_mac_address)
+            refclk_freqs = ETH_PHYS[self.eth_phy].refclk_freqs
+            if refclk_freqs and self.eth_refclk_freq is None:
+                self.eth_refclk_freq = refclk_freqs[0]
 
     def modules(self):
         return [ExternalModule.from_dict(k, v) for k, v in self.external_modules.items()]
@@ -424,28 +543,68 @@ class GeneratorOpts:
         if self.device not in DEVICES:
             errors.append(f"eth_mode: Ethernet requires a real device, got device {self.device!r}")
 
-        if self.eth_phy not in ETH_PHYS:
+        spec = ETH_PHYS.get(self.eth_phy)
+        if spec is None:
             errors.append(f"eth_phy: {self.eth_phy!r} is not one of {', '.join(ETH_PHYS)}")
-        elif self.device in DEVICES and self.device not in ETH_PHYS[self.eth_phy].devices:
-            errors.append(f"eth_phy: {self.eth_phy} is not supported on device {self.device!r}")
+        else:
+            if self.device in DEVICES and self.device not in spec.devices:
+                errors.append(f"eth_phy: {self.eth_phy} is not supported on device {self.device!r}")
+            errors += self._check_eth_clocks(spec)
 
-        try:
-            ipaddress.IPv4Address(str(self.eth_ip_address))
-        except ValueError:
-            errors.append(f"eth_ip_address: {self.eth_ip_address!r} is not a valid IPv4 address")
+        def check_ip(attr):
+            try:
+                ipaddress.IPv4Address(str(getattr(self, attr)))
+            except ValueError:
+                errors.append(f"{attr}: {getattr(self, attr)!r} is not a valid IPv4 address")
 
-        try:
-            if not 0 <= parse_int(self.eth_mac_address) < 2**48:
-                raise ValueError
-        except (TypeError, ValueError):
-            errors.append(f"eth_mac_address: expected a 48-bit integer, got {self.eth_mac_address!r}")
+        def check_mac(attr):
+            try:
+                if not 0 <= parse_int(getattr(self, attr)) < 2**48:
+                    raise ValueError
+            except (TypeError, ValueError):
+                errors.append(f"{attr}: expected a 48-bit integer, got {getattr(self, attr)!r}")
 
+        check_ip("eth_ip_address")
+        check_mac("eth_mac_address")
         try:
             if not 0 < parse_int(self.eth_udp_port) < 2**16:
                 raise ValueError
         except (TypeError, ValueError):
             errors.append(f"eth_udp_port: expected a port number (1-65535), got {self.eth_udp_port!r}")
 
+        # Hybrid mode: the CPU's software MAC needs its own MAC and IP address (add_etherbone rejects
+        # equal values). That a CPU is selected is checked in load_config (cpu_type is a SoCCore option).
+        if self.eth_mode == "Etherbone+MAC":
+            for attr in ("eth_cpu_local_ip", "eth_cpu_remote_ip"):
+                check_ip(attr)
+            check_mac("eth_cpu_mac_address")
+            try:
+                if parse_int(self.eth_cpu_mac_address) == parse_int(self.eth_mac_address):
+                    errors.append("eth_cpu_mac_address: must differ from eth_mac_address (Etherbone)")
+            except (TypeError, ValueError):
+                pass    # already reported
+            if str(self.eth_cpu_local_ip) == str(self.eth_ip_address):
+                errors.append("eth_cpu_local_ip: must differ from eth_ip_address (Etherbone)")
+
+        return errors
+
+    def _check_eth_clocks(self, spec):
+        errors = []
+        # Transceiver reference clock
+        if spec.refclk_freqs:
+            if self.eth_refclk_freq is not None and self.eth_refclk_freq not in spec.refclk_freqs:
+                allowed = ", ".join(f"{f/1e6:g} MHz" for f in spec.refclk_freqs)
+                errors.append(f"eth_refclk_freq: {self.eth_refclk_freq/1e6:g} MHz is not supported by "
+                              f"{self.eth_phy} (allowed: {allowed})")
+        # 10BASE-T runs from sys: a multiple of 20 MHz (half-bit time), at least 60 MHz (receiver).
+        if self.eth_phy == "10BASE-T" and isinstance(self.sys_clk_freq, (int, float)):
+            if self.sys_clk_freq < 60e6 or self.sys_clk_freq % 20e6 != 0:
+                errors.append(f"sys_clk_freq: 10BASE-T needs a multiple of 20 MHz of at least 60 MHz, "
+                              f"got {self.sys_clk_freq/1e6:g} MHz")
+        # 32-bit PHYs (GateMate 1000BASE-X at 31.25 MHz): the 32-bit core in sys must carry 1 Gbps.
+        if spec.data_width == 32 and isinstance(self.sys_clk_freq, (int, float)) and self.sys_clk_freq < 31.25e6:
+            errors.append(f"sys_clk_freq: {self.eth_phy} needs at least 31.25 MHz, "
+                          f"got {self.sys_clk_freq/1e6:g} MHz")
         return errors
 
 @dataclass
@@ -459,7 +618,7 @@ class Config:
 #The GUI writes these as plain strings; real YAML booleans/null work as well.
 STRING_SENTINELS = {"False": False, "True": True, "None": None}
 #PyYAML reads e.g. "50e6" as a string, so frequencies are converted explicitly.
-FREQUENCY_KEYS = ("sys_clk_freq", "ref_clk_freq")
+FREQUENCY_KEYS = ("sys_clk_freq", "ref_clk_freq", "eth_refclk_freq")
 
 def _param_names(func):
     """Names of the named (non **kwargs) parameters of a callable, without self."""
@@ -527,6 +686,10 @@ def load_config(filename, overrides=()):
     if unknown:                 # ... but typos are now visible
         print(f"Warning: unrecognized config keys (passed to SoCCore unchanged): {', '.join(unknown)}",
               file=sys.stderr)
+
+    # Hybrid Ethernet mode gives the CPU a software MAC, so a CPU is required.
+    if gen.eth_mode == "Etherbone+MAC" and "cpu_type" in soc and soc["cpu_type"] is None:
+        raise ConfigError("eth_mode: Etherbone+MAC (hybrid mode) requires a CPU, but cpu_type is None")
 
     # We only generate sources here; the build itself is done by the user's own flow.
     builder["build_backend"]    = "litex"
@@ -670,24 +833,30 @@ class LiteXSoCGenerator(SoCMini):
     def _add_ethernet(self, opts):
         if opts.eth_mode is None:
             return
-        platform = self.platform
-        spec     = ETH_PHYS[opts.eth_phy]   # validated in GeneratorOpts
+        spec = ETH_PHYS[opts.eth_phy]   # validated in GeneratorOpts
 
-        # PHY. The pads appear as eth_clocks_* and eth_* ports of the generated SoC module.
-        platform.add_extension(spec.make_ios())
-        self.ethphy = spec.make_phy(
-            clock_pads = platform.request("eth_clocks"),
-            pads       = platform.request("eth"),
+        # PHY. Its pads appear as eth_* (and eth_clocks_*) ports of the generated SoC module.
+        self.ethphy = spec.make(self, self.platform, opts)
+
+        # Hardware UDP/IP stack with Etherbone (Wishbone master). In hybrid mode (with_ethmac) the
+        # MAC is shared with a software MAC for the CPU, which uses its own MAC/IP addresses.
+        with_ethmac = (opts.eth_mode == "Etherbone+MAC")
+        kwargs = dict(
+            phy                     = self.ethphy,
+            data_width              = spec.data_width,
+            ip_address              = str(opts.eth_ip_address),
+            mac_address             = opts.eth_mac_address,
+            udp_port                = opts.eth_udp_port,
+            with_timing_constraints = spec.timing_constraints,
+            with_ethmac             = with_ethmac,
         )
-
-        # Etherbone: UDP/IP stack with a Wishbone bus master (does not need a CPU).
-        if opts.eth_mode == "Etherbone":
-            self.add_etherbone(
-                phy         = self.ethphy,
-                ip_address  = str(opts.eth_ip_address),
-                mac_address = opts.eth_mac_address,
-                udp_port    = opts.eth_udp_port,
+        if with_ethmac:
+            kwargs.update(
+                ethmac_address   = opts.eth_cpu_mac_address,
+                ethmac_local_ip  = str(opts.eth_cpu_local_ip),
+                ethmac_remote_ip = str(opts.eth_cpu_remote_ip),
             )
+        self.add_etherbone(**kwargs)
 
     # External modules -------------------------------------------------------------------------------
     def _add_external_modules(self, opts):
@@ -783,8 +952,11 @@ def main(argv=None):
     except (ConfigError, OSError, yaml.YAMLError) as e:
         sys.exit(f"Error: {e}")
 
-    # SoC.
-    soc = LiteXSoCGenerator(cfg.gen, cfg.soc)
+    # SoC. ConfigError here comes from checks that need LiteX, e.g. a PHY missing in the installed LiteEth.
+    try:
+        soc = LiteXSoCGenerator(cfg.gen, cfg.soc)
+    except ConfigError as e:
+        sys.exit(f"Error: {e}")
 
     # Build
     builder = Builder(soc, **cfg.builder)
